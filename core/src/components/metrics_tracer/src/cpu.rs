@@ -66,11 +66,42 @@ pub fn per_cpu_bytes_alloc(ctx: &TracePointContext) -> Result<((u32, u32, [u8; 1
 
     Ok((bytes_alloc, tgid, command))
 }
+// Linux 6.16 changed the `sched_stat_wait` tracepoint entry: `comm` became a
+// `__data_loc` descriptor (u32: low 16 bits offset, high 16 bits length) and
+// `delay` moved from offset 32 to offset 16. Before 6.16 `comm` is an inline
+// 16-byte array at offset 8.
+// The metrics service sets this constant before loading the object, so the
+// verifier eliminates the branch for the format the running kernel does not use.
+#[unsafe(no_mangle)]
+static SCHED_STAT_WAIT_DATA_LOC: u8 = 0;
+
+const SCHED_STAT_WAIT_COMM_OFFSET: usize = 8;
+
+fn sched_stat_wait_uses_data_loc() -> bool {
+    unsafe { core::ptr::read_volatile(&raw const SCHED_STAT_WAIT_DATA_LOC) != 0 }
+}
+
+fn extract_command_from_data_loc(ctx: &TracePointContext, data_loc: u32) -> Result<[u8; 16], i64> {
+    let offset = (data_loc & 0xFFFF) as usize;
+    let length = (data_loc >> 16) as usize;
+    let mut command = [0u8; 16];
+
+    for i in 0..length.min(command.len()) {
+        let byte: u8 = unsafe { ctx.read_at(offset + i)? };
+        if byte == 0 {
+            break;
+        }
+        command[i] = byte;
+    }
+
+    Ok(command)
+}
+
 // sometimes this tracepoint does not work. A possible fix is to enable the tracepoint using
 // sudo sysctl kernel.sched_schedstats=1
 pub fn sched_stat_wait(ctx: &TracePointContext) -> Result<SchedStatWait, i64> {
-    let delay_offset = 16;
-    let command_offset = 8;
+    let data_loc_format = sched_stat_wait_uses_data_loc();
+    let delay_offset = if data_loc_format { 16 } else { 32 };
 
     //let tgid: u32 = unsafe { ctx.read_at(tgid_offset) }?;
     let pid_tgid: u64 = bpf_get_current_pid_tgid();
@@ -78,7 +109,12 @@ pub fn sched_stat_wait(ctx: &TracePointContext) -> Result<SchedStatWait, i64> {
     let cgroup_id: u64 = unsafe { bpf_get_current_cgroup_id() };
 
     let delay = unsafe { ctx.read_at(delay_offset) }?;
-    let command = unsafe { ctx.read_at(command_offset) }?;
+    let command: [u8; 16] = if data_loc_format {
+        let data_loc: u32 = unsafe { ctx.read_at(SCHED_STAT_WAIT_COMM_OFFSET) }?;
+        extract_command_from_data_loc(ctx, data_loc)?
+    } else {
+        unsafe { ctx.read_at(SCHED_STAT_WAIT_COMM_OFFSET) }?
+    };
 
     Ok(SchedStatWait {
         tgid,
